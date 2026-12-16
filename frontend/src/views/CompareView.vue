@@ -132,6 +132,7 @@ const stressChartMetrics = [
   { value: "avg_ttft_ms", label: "平均 TTFT (ms)", unit: "ms" },
   { value: "avg_tpot_ms", label: "平均 TPOT (ms)", unit: "ms" },
   { value: "p95_latency_seconds", label: "P95 延迟 (s)", unit: "s" },
+  { value: "avg_cached_percent", label: "KV 命中率 (%)", unit: "%" },
   { value: "success_rate", label: "成功率 (%)", unit: "%" },
 ];
 

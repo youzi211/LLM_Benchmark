@@ -118,9 +118,14 @@ export function stressGroupKey(task: TaskLike): string {
 function scenarioLabel(task: TaskLike): string {
   const config = (task.request_config || {}) as Record<string, any>;
   const dataset = String(config.dataset || "压测");
+  if (Number(config.prefix_length) > 0) return `KV缓存 · prefix ${config.prefix_length}`;
+  if (dataset === "flickr8k") return `图文 · ${dataset}`;
   if (config.dataset_args?.target_input_len) return `短回答 · ${config.dataset_args.target_input_len} 输入`;
   if (Number(config.max_tokens) >= 4096) return `长回答 · ${dataset}`;
   if (dataset === "longalpaca") return `长文本 · ${dataset}`;
+  if (dataset === "random" && config.min_prompt_length && config.min_prompt_length === config.max_prompt_length) {
+    return `随机文本 · ${config.max_prompt_length} 输入`;
+  }
   return `${dataset} · max ${config.max_tokens ?? "默认"}`;
 }
 

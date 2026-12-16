@@ -167,6 +167,11 @@ const latencyOption = computed(() => makeLineOption("延迟", "s", activeRuns.va
   ["p95_latency_seconds", "P95"],
   ["p99_latency_seconds", "P99"],
 ]));
+const streamingLatencyOption = computed(() => makeLineOption("TTFT / TPOT", "ms", activeRuns.value, [
+  ["avg_ttft_ms", "平均 TTFT"],
+  ["p95_ttft_ms", "P95 TTFT"],
+  ["avg_tpot_ms", "平均 TPOT"],
+]));
 const successOption = computed(() => makeLineOption(
   "成功率",
   "%",
@@ -909,10 +914,11 @@ watch(() => route.query.task_id, () => { void selectRequestedTask(); });
         <el-tabs v-model="resultTab" class="lb-eval-tabs">
           <el-tab-pane label="性能图表" name="charts">
             <template v-if="activeRuns.length">
-              <div class="lb-eval-chart-switch"><el-segmented v-model="chartTab" :options="[{ label: '请求吞吐', value: 'requests' }, { label: 'Token 吞吐', value: 'tokens' }, { label: '延迟', value: 'latency' }, { label: '成功率', value: 'success' }]" /></div>
+              <div class="lb-eval-chart-switch"><el-segmented v-model="chartTab" :options="[{ label: '请求吞吐', value: 'requests' }, { label: 'Token 吞吐', value: 'tokens' }, { label: '延迟', value: 'latency' }, { label: 'TTFT / TPOT', value: 'streaming' }, { label: '成功率', value: 'success' }]" /></div>
               <EChart v-if="resultTab === 'charts' && chartTab === 'requests'" :option="requestThroughputOption" height="340px" />
               <EChart v-if="resultTab === 'charts' && chartTab === 'tokens'" :option="tokenThroughputOption" height="340px" />
               <EChart v-if="resultTab === 'charts' && chartTab === 'latency'" :option="latencyOption" height="340px" />
+              <EChart v-if="resultTab === 'charts' && chartTab === 'streaming'" :option="streamingLatencyOption" height="340px" />
               <EChart v-if="resultTab === 'charts' && chartTab === 'success'" :option="successOption" height="340px" />
             </template>
             <EmptyState v-else :title="finalStatus(selected.status) ? '暂无档位结果' : '等待压测结果'" description="每个档位完成后，吞吐与延迟数据会展示在这里。" />
@@ -933,7 +939,10 @@ watch(() => route.query.task_id, () => { void selectRequestedTask(); });
           <el-table-column prop="avg_itl_ms" label="ITL(ms)" width="95"><template #default="{ row }">{{ formatMetric(row.avg_itl_ms) }}</template></el-table-column>
           <el-table-column prop="avg_input_tokens" label="输入 Token" width="105"><template #default="{ row }">{{ formatMetric(row.avg_input_tokens) }}</template></el-table-column>
           <el-table-column prop="avg_output_tokens" label="输出 Token" width="105"><template #default="{ row }">{{ formatMetric(row.avg_output_tokens) }}</template></el-table-column>
+          <el-table-column prop="avg_cached_percent" label="KV 命中(%)" width="105"><template #default="{ row }">{{ formatMetric(row.avg_cached_percent) }}</template></el-table-column>
           <el-table-column prop="avg_turns" label="平均轮数" width="95"><template #default="{ row }">{{ formatMetric(row.avg_turns) }}</template></el-table-column>
+          <el-table-column prop="avg_first_turn_ttft_ms" label="首轮 TTFT(ms)" width="120"><template #default="{ row }">{{ formatMetric(row.avg_first_turn_ttft_ms) }}</template></el-table-column>
+          <el-table-column prop="avg_subsequent_turn_ttft_ms" label="后续轮 TTFT(ms)" width="130"><template #default="{ row }">{{ formatMetric(row.avg_subsequent_turn_ttft_ms) }}</template></el-table-column>
         </el-table>
             <EmptyState v-else title="暂无档位明细" description="尚未收到可展示的压测档位结果。" />
           </el-tab-pane>
