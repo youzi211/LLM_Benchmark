@@ -23,12 +23,32 @@ export interface ModelConfigCreate {
   protocol: ModelProtocol;
   base_url: string;
   api_key: string;
+  copy_api_key_from?: string;
   model: string;
   timeout_seconds?: number;
   enabled?: boolean;
   declared_context_tokens?: number | null;
   declared_max_output_tokens?: number | null;
   concurrency_levels?: number[];
+}
+
+export interface ModelTestPayload {
+  model_id?: string;
+  protocol?: ModelProtocol;
+  base_url?: string;
+  api_key?: string;
+  copy_api_key_from?: string;
+  model?: string;
+  timeout_seconds?: number;
+}
+
+export interface ModelTestResult {
+  ok: boolean;
+  latency_ms?: number | null;
+  http_status?: number | null;
+  model_echo?: string | null;
+  preview?: string | null;
+  error?: string | null;
 }
 
 export type ModelConfigUpdate = Partial<Omit<ModelConfigCreate, "id">>;
@@ -54,4 +74,9 @@ export async function updateModel(id: string, patch: ModelConfigUpdate): Promise
 export async function deleteModel(id: string): Promise<{ deleted: boolean }> {
   const { data } = await http.delete(`/models/${encodeURIComponent(id)}`);
   return data as { deleted: boolean };
+}
+
+export async function testModelConnectivity(payload: ModelTestPayload): Promise<ModelTestResult> {
+  const { data } = await http.post("/models/test", payload);
+  return data as ModelTestResult;
 }

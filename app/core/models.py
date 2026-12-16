@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.core.statuses import Protocol, TaskStatus
 
@@ -42,6 +42,33 @@ class ModelConfigBase(BaseModel):
 
 class ModelConfigCreate(ModelConfigBase):
     id: str = Field(pattern=r"^[a-zA-Z0-9_.-]+$", min_length=1, max_length=128)
+    api_key: str = ""
+    copy_api_key_from: str | None = None
+
+    @model_validator(mode="after")
+    def require_api_key_or_source(self) -> "ModelConfigCreate":
+        if not self.api_key.strip() and not (self.copy_api_key_from and self.copy_api_key_from.strip()):
+            raise ValueError("api_key is required unless copy_api_key_from is provided")
+        return self
+
+
+class ModelTestRequest(BaseModel):
+    model_id: str | None = None
+    protocol: Protocol | None = None
+    base_url: str | None = None
+    api_key: str | None = None
+    model: str | None = None
+    timeout_seconds: int = Field(default=15, ge=1, le=120)
+    copy_api_key_from: str | None = None
+
+
+class ModelTestResponse(BaseModel):
+    ok: bool
+    latency_ms: float | None = None
+    http_status: int | None = None
+    model_echo: str | None = None
+    preview: str | None = None
+    error: str | None = None
 
 
 class ModelConfigUpdate(BaseModel):
@@ -74,7 +101,8 @@ class ModelConfigUpdate(BaseModel):
         return cleaned
 
 
-class ModelConfig(ModelConfigCreate):
+class ModelConfig(ModelConfigBase):
+    id: str = Field(pattern=r"^[a-zA-Z0-9_.-]+$", min_length=1, max_length=128)
     archived_at: datetime | None = None
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)

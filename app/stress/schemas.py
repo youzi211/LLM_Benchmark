@@ -206,6 +206,7 @@ class StressProgress(BaseModel):
     current_run_total: int | None = None
     percent: float | None = Field(default=None, ge=0, le=100)
     updated_at: datetime | None = None
+    partial_runs: list[StressRunResult] = Field(default_factory=list)
 
 
 class StressNormalizedResult(BaseModel):

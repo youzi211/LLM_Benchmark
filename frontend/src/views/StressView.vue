@@ -29,6 +29,7 @@ import {
   fetchStressDatasets,
   finalStatus,
   formatDate,
+  getStressLogs,
   getStressProgress,
   getStressTask,
   listStressArtifacts,
@@ -69,6 +70,10 @@ const selectedDataset = ref<string>("");
 const advancedOpen = ref(false);
 const artifactsLoading = ref(false);
 const artifacts = ref<StressArtifact[]>([]);
+const logsOpen = ref(false);
+const logsLoading = ref(false);
+const logLines = ref<string[]>([]);
+const logTotalLines = ref(0);
 const form = ref({
   mode: "closed", parallel: "1,5,10,20", number: "10,50,100,200", rate: "",
   stream: "", dataset: "", dataset_path: "", data_source: "", min_prompt_length: "",
@@ -79,10 +84,22 @@ const form = ref({
   stop: "", dataset_args: "", extra_args: "",
 });
 
-const datasetList = computed(() => Object.values(stressDatasets.value).sort((a, b) => Number(b.is_default) - Number(a.is_default)));
+function isDatasetUnavailable(ds: StressDatasetMeta) {
+  return Boolean(ds.is_local_resolvable && !ds.available_local);
+}
+
+const datasetList = computed(() => Object.values(stressDatasets.value).sort((a, b) => {
+  const ua = isDatasetUnavailable(a) ? 1 : 0;
+  const ub = isDatasetUnavailable(b) ? 1 : 0;
+  if (ua !== ub) return ua - ub;
+  return Number(b.is_default) - Number(a.is_default);
+}));
+const unavailableDatasets = computed(() => datasetList.value.filter(isDatasetUnavailable));
 const selectedDatasetMeta = computed(() => stressDatasets.value[selectedDataset.value]);
 const selectedDatasetScene = computed(() => {
   const name = selectedDataset.value.toLowerCase();
+  const categories = (selectedDatasetMeta.value?.categories || []).map((c) => c.toLowerCase());
+  if (categories.includes("multimodal") || name.includes("flickr") || name.includes("vl")) return "多模态图文";
   if (name.includes("multi_turn")) return "多轮对话";
   if (name.includes("long") || name.includes("kontext")) return "长上下文";
   return "短对话 / 吞吐基线";
@@ -90,7 +107,24 @@ const selectedDatasetScene = computed(() => {
 const normalizedResult = computed<any>(() => selected.value?.normalized_result || null);
 const progressDetail = computed<any>(() => selected.value?.progress_detail || null);
 const selectedProgress = computed(() => progressPercentOf(progressDetail.value));
-const resultSummary = computed<Record<string, unknown>>(() => normalizedResult.value?.summary || {});
+const activeRuns = computed<any[]>(() => {
+  const completed = runsOf(selected.value);
+  if (completed.length) return completed;
+  const partial = progressDetail.value?.partial_runs;
+  return Array.isArray(partial) ? partial : [];
+});
+const isPartialRuns = computed(() => !runsOf(selected.value).length && activeRuns.value.length > 0);
+const resultSummary = computed<Record<string, unknown>>(() => {
+  const raw = normalizedResult.value?.summary;
+  if (raw && Object.keys(raw).length) return raw;
+  if (!activeRuns.value.length) return {};
+  const reqs = activeRuns.value.map((r) => stressMetricValue(r.request_throughput)).filter((v): v is number => v !== undefined);
+  const outs = activeRuns.value.map((r) => stressMetricValue(r.output_throughput)).filter((v): v is number => v !== undefined);
+  return {
+    best_req_throughput: reqs.length ? Math.max(...reqs) : undefined,
+    best_output_throughput: outs.length ? Math.max(...outs) : undefined,
+  };
+});
 const selectedConfig = computed<Record<string, unknown>>(() =>
   (selected.value?.request_config as Record<string, unknown> | undefined) || {},
 );
@@ -100,14 +134,14 @@ const groupMembers = computed(() => {
     .filter((task) => groupKey(task) === selectedGroupKey.value)
     .sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")));
 });
-const totals = computed(() => runsOf(selected.value).reduce((acc: any, run: any) => {
+const totals = computed(() => activeRuns.value.reduce((acc: any, run: any) => {
   acc.total += Number(run.total || 0);
   acc.success += Number(run.success || 0);
   acc.failed += Number(run.failed || 0);
   return acc;
 }, { total: 0, success: 0, failed: 0 }));
-const progressSuccess = computed(() => progressDetail.value?.success_requests ?? (runsOf(selected.value).length ? totals.value.success : "—"));
-const progressFailed = computed(() => progressDetail.value?.failed_requests ?? (runsOf(selected.value).length ? totals.value.failed : "—"));
+const progressSuccess = computed(() => progressDetail.value?.success_requests ?? (activeRuns.value.length ? totals.value.success : "—"));
+const progressFailed = computed(() => progressDetail.value?.failed_requests ?? (activeRuns.value.length ? totals.value.failed : "—"));
 
 const metricFormatter = new Intl.NumberFormat("zh-CN", { maximumSignificantDigits: 5 });
 function formatMetric(value: unknown) {
@@ -121,14 +155,14 @@ function rowErrorSummary(row: any) {
   return taskErrorSummary({ status: row.status, error: row.error, errors: row.normalized_result?.errors });
 }
 
-const requestThroughputOption = computed(() => makeLineOption("请求吞吐", "req/s", runsOf(selected.value), [
+const requestThroughputOption = computed(() => makeLineOption("请求吞吐", "req/s", activeRuns.value, [
   ["request_throughput", "请求吞吐"],
 ]));
-const tokenThroughputOption = computed(() => makeLineOption("Token 吞吐", "tok/s", runsOf(selected.value), [
+const tokenThroughputOption = computed(() => makeLineOption("Token 吞吐", "tok/s", activeRuns.value, [
   ["output_throughput", "输出吞吐"],
   ["total_throughput", "总吞吐"],
 ]));
-const latencyOption = computed(() => makeLineOption("延迟", "s", runsOf(selected.value), [
+const latencyOption = computed(() => makeLineOption("延迟", "s", activeRuns.value, [
   ["avg_latency_seconds", "平均"],
   ["p95_latency_seconds", "P95"],
   ["p99_latency_seconds", "P99"],
@@ -136,7 +170,7 @@ const latencyOption = computed(() => makeLineOption("延迟", "s", runsOf(select
 const successOption = computed(() => makeLineOption(
   "成功率",
   "%",
-  runsOf(selected.value).map((run) => ({ ...run, success_rate_percent: stressRatePercent(run.success_rate) })),
+  activeRuns.value.map((run) => ({ ...run, success_rate_percent: stressRatePercent(run.success_rate) })),
   [["success_rate_percent", "成功率"]],
 ));
 
@@ -172,7 +206,7 @@ function formatTaskError(error: unknown) {
 async function loadDatasets() {
   datasetsLoading.value = true;
   try {
-    const result = await fetchStressDatasets();
+    const result = await fetchStressDatasets(true);
     stressDatasets.value = result.datasets;
     datasetsError.value = "";
     defaultStressDataset.value = result.default_dataset;
@@ -186,6 +220,143 @@ async function loadDatasets() {
     datasetsLoading.value = false;
   }
 }
+
+async function loadStressLogs(taskId?: string) {
+  const id = taskId || selected.value?.task_id;
+  if (!id || (selected.value as any)?.grouped) return;
+  logsLoading.value = true;
+  try {
+    const res = await getStressLogs(String(id), 80);
+    if (selected.value?.task_id === id) {
+      logLines.value = res.lines;
+      logTotalLines.value = res.total_lines;
+    }
+  } catch {
+    // 忽略单次日志拉取错误
+  } finally {
+    logsLoading.value = false;
+  }
+}
+
+function toggleLogs() {
+  logsOpen.value = !logsOpen.value;
+  if (logsOpen.value && selected.value?.task_id) {
+    void loadStressLogs(String(selected.value.task_id));
+  }
+}
+
+type StressPresetKey = "quick" | "standard" | "multimodal" | "limit";
+function applyPreset(key: StressPresetKey) {
+  custom.value = true;
+  form.value.mode = "closed";
+  if (key === "quick") {
+    form.value.parallel = "1,5,10";
+    form.value.number = "5,15,30";
+    form.value.max_tokens = "256";
+    form.value.warmup_num = "1";
+    form.value.read_timeout = "180";
+    form.value.connect_timeout = "30";
+  } else if (key === "standard") {
+    const ds = stressDatasets.value.longalpaca && !isDatasetUnavailable(stressDatasets.value.longalpaca)
+      ? "longalpaca"
+      : defaultStressDataset.value;
+    if (ds) pickDataset(ds);
+    form.value.parallel = "1,5,10,20";
+    form.value.number = "10,50,100,200";
+    form.value.max_tokens = "512";
+    form.value.warmup_num = "2";
+    form.value.read_timeout = "300";
+    form.value.connect_timeout = "30";
+  } else if (key === "multimodal") {
+    const flickr = stressDatasets.value.flickr8k;
+    if (flickr && !isDatasetUnavailable(flickr)) {
+      pickDataset("flickr8k");
+    } else {
+      ElMessage.warning("当前服务器尚未就绪 flickr8k，请先落盘到 data/stress_datasets/flickr8k 后刷新检测");
+    }
+    form.value.parallel = "1,5,10,20";
+    form.value.number = "10,30,60,100";
+    form.value.max_tokens = "256";
+    form.value.warmup_num = "2";
+    form.value.read_timeout = "300";
+    form.value.connect_timeout = "30";
+  } else if (key === "limit") {
+    form.value.parallel = "20,40,60,80";
+    form.value.number = "60,120,180,240";
+    form.value.warmup_num = "2";
+    form.value.connect_timeout = "30";
+    form.value.read_timeout = "300";
+  }
+}
+
+function reuseConfigFromSelected(stepUp = false) {
+  const task = selected.value as any;
+  if (!task) return;
+  const cfg = (task.request_config || {}) as Record<string, any>;
+  if (task.model_id && store.models.some((m) => m.id === task.model_id)) {
+    store.currentId = task.model_id;
+  }
+  custom.value = true;
+  form.value.mode = cfg.open_loop ? "open" : "closed";
+  const prevParallel = Array.isArray(cfg.parallel) ? cfg.parallel.map(Number).filter((n: number) => Number.isFinite(n) && n > 0) : [];
+  const prevNumber = Array.isArray(cfg.number) ? cfg.number.map(Number).filter((n: number) => Number.isFinite(n) && n > 0) : [];
+  if (stepUp && !cfg.open_loop && prevParallel.length) {
+    const maxP = Math.max(...prevParallel);
+    const nextP = maxP <= 10 ? [15, 25, 40] : maxP <= 20 ? [30, 50, 80] : maxP <= 50 ? [60, 80, 100] : [maxP + 20, maxP + 40, maxP + 60];
+    form.value.parallel = nextP.join(",");
+    form.value.number = nextP.map((p) => p * 3).join(",");
+  } else {
+    if (prevParallel.length) form.value.parallel = prevParallel.join(",");
+    if (prevNumber.length) form.value.number = prevNumber.join(",");
+  }
+  if (cfg.rate != null && Number(cfg.rate) > 0) {
+    form.value.rate = Array.isArray(cfg.rate) ? cfg.rate.join(",") : String(cfg.rate);
+  }
+  if (cfg.dataset) pickDataset(String(cfg.dataset));
+  form.value.stream = cfg.stream === true ? "true" : cfg.stream === false ? "false" : "";
+  form.value.min_prompt_length = cfg.min_prompt_length != null ? String(cfg.min_prompt_length) : "";
+  form.value.max_prompt_length = cfg.max_prompt_length != null ? String(cfg.max_prompt_length) : "";
+  form.value.min_tokens = cfg.min_tokens != null ? String(cfg.min_tokens) : "";
+  form.value.max_tokens = cfg.max_tokens != null ? String(cfg.max_tokens) : "";
+  form.value.warmup_num = cfg.warmup_num != null && Number(cfg.warmup_num) > 0 ? String(cfg.warmup_num) : (stepUp ? "2" : "");
+  form.value.connect_timeout = cfg.connect_timeout != null ? String(cfg.connect_timeout) : (stepUp ? "30" : "");
+  form.value.read_timeout = cfg.read_timeout != null ? String(cfg.read_timeout) : (stepUp ? "300" : "");
+  form.value.total_timeout = cfg.total_timeout != null ? String(cfg.total_timeout) : "";
+  form.value.tokenizer_path = cfg.tokenizer_path ? String(cfg.tokenizer_path) : "";
+  form.value.prefix_length = cfg.prefix_length != null && Number(cfg.prefix_length) > 0 ? String(cfg.prefix_length) : "";
+  form.value.multi_turn = Boolean(cfg.multi_turn);
+  form.value.dataset_args = cfg.dataset_args && Object.keys(cfg.dataset_args).length ? JSON.stringify(cfg.dataset_args) : "";
+  form.value.extra_args = cfg.extra_args && Object.keys(cfg.extra_args).length ? JSON.stringify(cfg.extra_args) : "";
+  configurationVisible.value = true;
+}
+
+const formRequestSummary = computed(() => {
+  if (!custom.value) return "";
+  try {
+    const nums = parseIntegerList(form.value.number) || [];
+    if (!nums.length) return "";
+    const total = nums.reduce((a, b) => a + b, 0);
+    return `预计 ${nums.length} 档，共 ${total} 条请求`;
+  } catch {
+    return "";
+  }
+});
+
+const formWarnings = computed(() => {
+  if (!custom.value) return [];
+  const list: string[] = [];
+  const warmup = Number(form.value.warmup_num || 0);
+  if (!form.value.warmup_num.trim() || warmup <= 0) {
+    list.push("未配置预热请求（warmup_num），首档 TTFT 可能包含冷启动抖动。");
+  }
+  try {
+    const pars = parseIntegerList(form.value.parallel) || [];
+    if (form.value.mode === "closed" && pars.length && Math.max(...pars) >= 20 && !form.value.read_timeout.trim()) {
+      list.push("高并发（>=20）建议在高级参数中设置读取超时（如 300s），避免异常连接长时间挂起。");
+    }
+  } catch { /* ignore parse error while typing */ }
+  return list;
+});
 
 // 运行中的分组只认组内任务，避免列表刷新后 group_key 重复或消失导致选中错位。
 function resolveGroupSelection() {
@@ -208,6 +379,7 @@ async function refreshSelected() {
     const detail = await getStressTask(String(selectedAny.task_id), false);
     if (request === detailRequests && selection === selectionVersion && !selectedGroupKey.value) {
       selected.value = detail;
+      if (logsOpen.value) void loadStressLogs(String(selectedAny.task_id));
     }
   } catch { /* 单次轮询失败保持旧数据 */ }
 }
@@ -430,6 +602,8 @@ async function selectTask(taskId: string, refreshList = false) {
   selected.value = cached;
   artifacts.value = [];
   artifactsLoading.value = false;
+  logLines.value = [];
+  logTotalLines.value = 0;
   let detail: TaskLike;
   try {
     detail = await getStressTask(taskId, finalStatus(cached?.status));
@@ -441,6 +615,7 @@ async function selectTask(taskId: string, refreshList = false) {
   }
   if (selection !== selectionVersion) return;
   selected.value = detail;
+  if (logsOpen.value) void loadStressLogs(taskId);
   if (detail.raw_output_dir) {
     artifactsLoading.value = true;
     try {
@@ -536,6 +711,17 @@ watch(() => route.query.task_id, () => { void selectRequestedTask(); });
         <div v-if="!custom" class="lb-eval-defaults"><strong>使用服务端默认方案</strong><p>自动采用默认负载档位、请求数及生成配置，无需逐项填写。默认数据集：{{ defaultStressDataset || '以服务端配置为准' }}。</p><p>完成后可查看请求 / Token 吞吐、延迟分布与流式指标。</p></div>
 
         <template v-if="custom">
+          <div class="lb-stress-presets">
+            <span class="lb-stress-presets__label">快捷预设</span>
+            <el-button size="small" plain @click="applyPreset('quick')">快速摸底</el-button>
+            <el-button size="small" plain @click="applyPreset('standard')">标准长文本</el-button>
+            <el-button size="small" plain @click="applyPreset('multimodal')">多模态图文</el-button>
+            <el-button size="small" plain @click="applyPreset('limit')">高并发冲顶</el-button>
+          </div>
+          <div v-if="formRequestSummary" class="lb-stress-estimate">{{ formRequestSummary }}</div>
+          <el-alert v-if="formWarnings.length" class="lb-eval-alert" type="warning" :closable="false" show-icon>
+            <template #title>{{ formWarnings.join(" ") }}</template>
+          </el-alert>
           <el-form-item label="负载模式">
             <el-segmented v-model="form.mode" :options="[{ label: '闭环并发', value: 'closed' }, { label: '开环速率', value: 'open' }]" />
             <p class="field-help">闭环控制同时在途请求数；开环按目标 RPS 发起请求，更适合验证限流和突发流量。</p>
@@ -553,10 +739,20 @@ watch(() => route.query.task_id, () => { void selectRequestedTask(); });
           <div class="lb-eval-form__section"><h3>测试数据</h3><p>选择语料和输入 / 输出长度，保证不同任务可重复对比。</p></div>
           <el-alert v-if="datasetsError" class="lb-eval-alert" type="warning" :closable="false" :title="`数据集列表加载失败：${datasetsError}`"><el-button link type="primary" @click="loadDatasets">重新加载</el-button></el-alert>
           <el-form-item label="测试数据集">
-            <el-select v-model="selectedDataset" :loading="datasetsLoading" aria-label="压测数据集" placeholder="使用服务端默认数据集" @change="pickDataset">
-              <el-option v-for="ds in datasetList" :key="ds.name" :label="ds.pretty_name || ds.name" :value="ds.name"><span>{{ ds.pretty_name || ds.name }}</span><small class="lb-stress-option-id">{{ ds.name }}</small></el-option>
-            </el-select>
+            <div class="lb-stress-dataset-row">
+              <el-select v-model="selectedDataset" :loading="datasetsLoading" aria-label="压测数据集" placeholder="使用服务端默认数据集" class="full-width" @change="pickDataset">
+                <el-option v-for="ds in datasetList" :key="ds.name" :label="ds.pretty_name || ds.name" :value="ds.name" :disabled="isDatasetUnavailable(ds)">
+                  <span>{{ ds.pretty_name || ds.name }}</span>
+                  <el-tag v-if="isDatasetUnavailable(ds)" size="small" type="info" effect="plain" class="lb-stress-option-tag">未落盘</el-tag>
+                  <small class="lb-stress-option-id">{{ ds.name }}</small>
+                </el-option>
+              </el-select>
+              <el-button :icon="Refresh" :loading="datasetsLoading" @click="loadDatasets">刷新检测</el-button>
+            </div>
           </el-form-item>
+          <div v-if="unavailableDatasets.length" class="lb-stress-unavailable-hint">
+            另有 {{ unavailableDatasets.length }} 个已声明数据集未在服务器落盘（{{ unavailableDatasets.map((d) => d.name).join("、") }}），下载到 <code>data/stress_datasets/&lt;name&gt;</code> 后点击「刷新检测」即可使用。
+          </div>
           <div v-if="selectedDatasetMeta" class="lb-eval-defaults"><strong>{{ selectedDatasetMeta.pretty_name || selectedDataset }} · {{ selectedDatasetScene }}</strong><p>{{ selectedDatasetMeta.description || '使用该数据集执行压测。' }}</p><div class="tag-row"><el-tag v-if="selectedDatasetMeta.available_local" size="small" effect="plain">本地可用</el-tag><el-tag v-for="category in selectedDatasetMeta.categories || []" :key="category" size="small" type="info" effect="plain">{{ category }}</el-tag></div></div>
 
           <el-row :gutter="16" class="mt">
@@ -608,7 +804,13 @@ watch(() => route.query.task_id, () => { void selectRequestedTask(); });
     <template #configuration-footer><el-button @click="configurationVisible = false">返回工作台</el-button><el-button type="primary" :icon="VideoPlay" :loading="submitting" :disabled="!store.currentId" @click="submit">开始压测评测</el-button></template>
 
     <template #list>
-      <div class="lb-eval-toolbar__mode"><span>记录视图</span><el-switch v-model="groupByConfig" aria-label="按方案归组" active-text="按方案归组" inactive-text="逐条任务" @change="clearSelection" /></div>
+      <div class="lb-eval-toolbar__mode">
+        <span>记录视图</span>
+        <div class="lb-stress-mode-actions">
+          <el-button v-if="groupByConfig" size="small" link type="primary" @click="groupByConfig = false">勾选对比</el-button>
+          <el-switch v-model="groupByConfig" aria-label="按方案归组" active-text="按方案归组" inactive-text="逐条任务" @change="clearSelection" />
+        </div>
+      </div>
       <div class="lb-eval-toolbar">
         <el-input v-model="queryText" :placeholder="groupByConfig ? '搜索方案 / 模型' : '搜索任务 ID / 模型'" aria-label="搜索压测任务" clearable>
           <template #prefix><el-icon><Search /></el-icon></template>
@@ -652,7 +854,12 @@ watch(() => route.query.task_id, () => { void selectRequestedTask(); });
       </el-table>
     </template>
 
-    <template #detail-actions><StatusTag v-if="selected" :cancelling="Boolean(selected.cancel_requested_at)" :status="selected.status ?? 'pending'" :label="stressStatusLabel(selected.status, Boolean((selected as any).grouped))" /><el-button v-if="selected && !(selected as any).grouped && !finalStatus(selected.status)" size="small" type="danger" plain @click="cancelTask(selected.task_id)">取消任务</el-button></template>
+    <template #detail-actions>
+      <el-button v-if="selected" size="small" @click="reuseConfigFromSelected(false)">复用参数</el-button>
+      <el-button v-if="selected" size="small" type="primary" plain @click="reuseConfigFromSelected(true)">升档复测</el-button>
+      <StatusTag v-if="selected" :cancelling="Boolean(selected.cancel_requested_at)" :status="selected.status ?? 'pending'" :label="stressStatusLabel(selected.status, Boolean((selected as any).grouped))" />
+      <el-button v-if="selected && !(selected as any).grouped && !finalStatus(selected.status)" size="small" type="danger" plain @click="cancelTask(selected.task_id)">取消任务</el-button>
+    </template>
     <template #detail>
       <EmptyState
         v-if="!selected"
@@ -676,15 +883,22 @@ watch(() => route.query.task_id, () => { void selectRequestedTask(); });
             <span>已处理 {{ progressDetail?.completed_requests ?? '—' }}</span>
             <span>总请求 {{ progressDetail?.total_requests ?? '—' }}</span>
             <span>成功 {{ progressSuccess }}</span>
-            <span>失败 {{ progressFailed }}</span>
+            <span :class="{ 'lb-stress-danger-text': Number(progressFailed) > 0 }">失败 {{ progressFailed }}</span>
           </div>
+          <div class="lb-stress-log-toggle">
+            <el-button size="small" link type="primary" @click="toggleLogs">{{ logsOpen ? '收起实时日志' : '查看实时日志' }}</el-button>
+            <el-button v-if="logsOpen" size="small" link :loading="logsLoading" @click="loadStressLogs()">刷新日志</el-button>
+            <span v-if="logsOpen && logTotalLines" class="lb-stress-log-meta">最近 {{ logLines.length }} / 共 {{ logTotalLines }} 行</span>
+          </div>
+          <pre v-if="logsOpen" class="lb-stress-log-box">{{ logLines.length ? logLines.join('\n') : '暂无日志输出...' }}</pre>
         </div>
         <div v-if="selected.report_path || selected.raw_result" class="lb-eval-result-actions">
           <el-link v-if="selected.report_path" type="primary" :icon="Document" :href="`/api/stress/reports/${selected.task_id}`" target="_blank">打开 Markdown 报告</el-link>
           <el-link v-if="selected.raw_result" type="primary" :href="stressRawResultUrl(selected.task_id)" target="_blank"><el-icon><Download /></el-icon>原始结果 JSON</el-link>
         </div>
         <el-alert v-if="selected.error" class="lb-eval-alert" type="error" :closable="false" title="压测执行异常"><pre class="lb-eval-error">{{ JSON.stringify(selected.error, null, 2) }}</pre></el-alert>
-        <div v-if="runsOf(selected).length" class="lb-eval-stats">
+        <el-alert v-if="isPartialRuns" class="lb-eval-alert" type="info" :closable="false" show-icon :title="`阶段性实时数据：已完成 ${activeRuns.length} 个档位，后续档位仍在执行中`" />
+        <div v-if="activeRuns.length" class="lb-eval-stats">
           <div class="lb-eval-stat"><span>最高请求吞吐</span><strong>{{ formatMetric(resultSummary.best_req_throughput) }}</strong><small>req/s</small></div>
           <div class="lb-eval-stat"><span>最高输出吞吐</span><strong>{{ formatMetric(resultSummary.best_output_throughput) }}</strong><small>tok/s</small></div>
           <div class="lb-eval-stat"><span>成功请求</span><strong>{{ totals.success }}</strong><small>/ {{ totals.total }} 次请求</small></div>
@@ -694,7 +908,7 @@ watch(() => route.query.task_id, () => { void selectRequestedTask(); });
           :title="`已有 ${totals.failed} 个请求失败，请检查负载档位和原始产物`" />
         <el-tabs v-model="resultTab" class="lb-eval-tabs">
           <el-tab-pane label="性能图表" name="charts">
-            <template v-if="runsOf(selected).length">
+            <template v-if="activeRuns.length">
               <div class="lb-eval-chart-switch"><el-segmented v-model="chartTab" :options="[{ label: '请求吞吐', value: 'requests' }, { label: 'Token 吞吐', value: 'tokens' }, { label: '延迟', value: 'latency' }, { label: '成功率', value: 'success' }]" /></div>
               <EChart v-if="resultTab === 'charts' && chartTab === 'requests'" :option="requestThroughputOption" height="340px" />
               <EChart v-if="resultTab === 'charts' && chartTab === 'tokens'" :option="tokenThroughputOption" height="340px" />
@@ -705,7 +919,7 @@ watch(() => route.query.task_id, () => { void selectRequestedTask(); });
           </el-tab-pane>
           <el-tab-pane label="档位明细" name="runs">
             <p class="lb-eval-note">并发与请求速率分别展示；无效或缺失指标标为“—”。宽表可横向滚动。</p>
-        <el-table v-if="runsOf(selected).length" :data="runsOf(selected)" border>
+        <el-table v-if="activeRuns.length" :data="activeRuns" border>
           <el-table-column label="负载档位" width="140"><template #default="{ row }">{{ formatStressLoad(row, selectedConfig).label }}</template></el-table-column>
           <el-table-column prop="total" label="请求" width="76" />
           <el-table-column prop="success" label="成功" width="76" />
@@ -788,6 +1002,17 @@ watch(() => route.query.task_id, () => { void selectRequestedTask(); });
 .artifact-row strong, .artifact-row small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .artifact-row small { color: var(--el-text-color-secondary); }
 .artifact-row__meta { display: flex; flex: none; align-items: center; gap: 8px; color: var(--el-text-color-secondary); }
+.lb-stress-presets { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; }
+.lb-stress-presets__label { color: var(--el-text-color-secondary); font-size: 12px; font-weight: 600; }
+.lb-stress-estimate { margin-bottom: 12px; color: var(--el-text-color-secondary); font-size: 12px; }
+.lb-stress-dataset-row { display: flex; width: 100%; gap: 8px; }
+.lb-stress-option-tag { margin-left: 8px; }
+.lb-stress-unavailable-hint { margin: -6px 0 12px; color: var(--el-text-color-secondary); font-size: 12px; line-height: 1.5; }
+.lb-stress-mode-actions { display: flex; align-items: center; gap: 8px; }
+.lb-stress-danger-text { color: var(--lb-danger); font-weight: 600; }
+.lb-stress-log-toggle { display: flex; align-items: center; gap: 10px; margin-top: 10px; }
+.lb-stress-log-meta { color: var(--lb-muted); font-size: 11px; }
+.lb-stress-log-box { max-height: 220px; margin: 8px 0 0; padding: 10px 12px; overflow: auto; border: 1px solid var(--el-border-color-lighter); border-radius: 6px; background: var(--el-fill-color-darker); color: var(--el-text-color-primary); font: 11px/1.5 var(--font-mono); white-space: pre-wrap; word-break: break-all; }
 @media (max-width: 768px) { .artifact-row { align-items: flex-start; } }
 @media (prefers-reduced-motion: reduce) { .advanced-toggle .el-icon, .artifact-row { transition: none; } }
 </style>

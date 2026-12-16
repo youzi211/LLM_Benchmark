@@ -4,7 +4,7 @@
  * 接受 ?ids=a,b,c&types=basic,stress,intelligence, 并排显示每个任务的关键指标.
  * 适合选 2-4 个同类型任务做横向对比 (e.g. 同一模型不同版本, 或同一任务不同模型).
  */
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, defineAsyncComponent, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { useToast } from "@/composables/useToast";
 import PageHero from "@/components/layouts/PageHero.vue";
@@ -13,6 +13,9 @@ import EmptyState from "@/components/common/EmptyState.vue";
 import { Close, Download } from "@element-plus/icons-vue";
 import { getBasicTask, getStressTask, getIntelligenceTask, type TaskLike } from "@/api/evaluations";
 import { comparisonCsv, comparisonMetrics, type ComparisonMetric, type TaskComparisonType } from "@/utils/taskComparison";
+import { runsOfTask, stressMetricValue, stressRatePercent } from "@/stress/stressView";
+
+const EChart = defineAsyncComponent(() => import("@/components/EChart.vue"));
 
 const route = useRoute();
 const router = useRouter();
@@ -121,6 +124,76 @@ function getDuration(c: Column) {
 function getMetricCount(c: Column) {
   return comparisonMetrics(c.type, c.task).length;
 }
+
+const stressChartMetric = ref<string>("output_throughput");
+const stressChartMetrics = [
+  { value: "output_throughput", label: "输出吞吐 (tok/s)", unit: "tok/s" },
+  { value: "request_throughput", label: "请求吞吐 (req/s)", unit: "req/s" },
+  { value: "avg_ttft_ms", label: "平均 TTFT (ms)", unit: "ms" },
+  { value: "avg_tpot_ms", label: "平均 TPOT (ms)", unit: "ms" },
+  { value: "p95_latency_seconds", label: "P95 延迟 (s)", unit: "s" },
+  { value: "success_rate", label: "成功率 (%)", unit: "%" },
+];
+
+const isStressCompare = computed(() =>
+  columns.value.length >= 2
+  && columns.value.every((c) => c.type === "stress")
+  && columns.value.some((c) => runsOfTask(c.task).length > 0),
+);
+
+const stressCompareChartOption = computed(() => {
+  const metricDef = stressChartMetrics.find((m) => m.value === stressChartMetric.value) || stressChartMetrics[0];
+  const loadPoints = new Map<string, number>();
+  for (const col of columns.value) {
+    for (const run of runsOfTask(col.task)) {
+      const p = Number(run.parallel);
+      if (Number.isFinite(p) && p > 0) {
+        loadPoints.set(`并发 ${p}`, p);
+      } else if (Number.isFinite(Number(run.rate)) && Number(run.rate) > 0) {
+        const r = Number(run.rate);
+        loadPoints.set(`${r} req/s`, r);
+      }
+    }
+  }
+  const labels = Array.from(loadPoints.entries())
+    .sort((a, b) => a[1] - b[1])
+    .map(([label]) => label);
+
+  const series = columns.value.map((col) => {
+    const byLabel = new Map<string, any>();
+    for (const run of runsOfTask(col.task)) {
+      const p = Number(run.parallel);
+      const key = Number.isFinite(p) && p > 0
+        ? `并发 ${p}`
+        : (Number.isFinite(Number(run.rate)) && Number(run.rate) > 0 ? `${Number(run.rate)} req/s` : "");
+      if (key) byLabel.set(key, run);
+    }
+    const name = `${(col.task as any)?.model_config_name || col.task?.model_id || col.id} (${col.id.slice(-8)})`;
+    return {
+      name,
+      type: "line",
+      smooth: false,
+      symbolSize: 7,
+      connectNulls: true,
+      lineStyle: { width: 2 },
+      data: labels.map((label) => {
+        const run = byLabel.get(label);
+        if (!run) return null;
+        if (metricDef.value === "success_rate") return stressRatePercent(run.success_rate) ?? null;
+        return stressMetricValue(run[metricDef.value]) ?? null;
+      }),
+    };
+  });
+
+  return {
+    tooltip: { trigger: "axis" },
+    legend: { top: 0, left: 0, type: "scroll" },
+    grid: { left: 12, right: 24, top: 44, bottom: 12, containLabel: true },
+    xAxis: { type: "category", data: labels },
+    yAxis: { type: "value", name: metricDef.unit },
+    series,
+  };
+});
 </script>
 
 <template>
@@ -174,6 +247,15 @@ function getMetricCount(c: Column) {
           </div>
         </template>
       </div>
+    </div>
+
+    <!-- 压测档位曲线同屏对比 -->
+    <div v-if="isStressCompare" class="lb-cmp__table-wrap">
+      <div class="lb-cmp__chart-head">
+        <h3 class="lb-cmp__table-title">压测档位曲线对比</h3>
+        <el-segmented v-model="stressChartMetric" :options="stressChartMetrics.map((m) => ({ label: m.label, value: m.value }))" size="small" />
+      </div>
+      <EChart :option="stressCompareChartOption" height="340px" />
     </div>
 
     <!-- 指标横向对比表 -->
@@ -258,6 +340,15 @@ function getMetricCount(c: Column) {
   overflow: hidden;
   text-overflow: ellipsis;
   flex: 1 1 auto;
+}
+
+.lb-cmp__chart-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
 }
 
 .lb-cmp__col-type {

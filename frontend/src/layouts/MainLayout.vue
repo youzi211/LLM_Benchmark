@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from "vue";
 import { useRoute } from "vue-router";
-import { Close, Edit, Menu, Moon, Plus, Refresh, Setting, Sunny } from "@element-plus/icons-vue";
+import { Close, CopyDocument, Edit, Menu, Moon, Plus, Refresh, Setting, Sunny } from "@element-plus/icons-vue";
 import { useTheme } from "@/composables/useTheme";
 import { useModelsStore } from "@/stores/models";
 import { useHealthStore } from "@/stores/health";
@@ -19,6 +19,7 @@ const store = useModelsStore();
 const route = useRoute();
 const modelDrawerVisible = ref(false);
 const modelEditVisible = ref(false);
+const modelCloneVisible = ref(false);
 const evalscopeDrawerVisible = ref(false);
 const navigationVisible = ref(false);
 
@@ -145,6 +146,9 @@ onUnmounted(() => {
             <el-tooltip content="编辑模型" placement="bottom">
               <el-button text circle :icon="Edit" :disabled="!store.currentId" aria-label="编辑模型" @click="modelEditVisible = true" />
             </el-tooltip>
+            <el-tooltip content="复制当前模型" placement="bottom">
+              <el-button text circle :icon="CopyDocument" :disabled="!store.currentId" aria-label="复制当前模型" @click="modelCloneVisible = true" />
+            </el-tooltip>
           </div>
           <span class="lb-toolbar-divider" aria-hidden="true"></span>
           <el-button class="lb-model-add" :icon="Plus" aria-label="添加模型" @click="modelDrawerVisible = true"><span class="lb-toolbar-label">添加模型</span></el-button>
@@ -176,6 +180,7 @@ onUnmounted(() => {
     </el-drawer>
     <ModelCreateDrawer v-if="modelDrawerVisible" v-model="modelDrawerVisible" @created="onModelCreated" />
     <ModelCreateDrawer v-if="modelEditVisible" v-model="modelEditVisible" :edit-target="editingModel" @updated="onModelUpdated" @deleted="onModelDeleted" />
+    <ModelCreateDrawer v-if="modelCloneVisible" v-model="modelCloneVisible" :clone-from="editingModel" @created="onModelCreated" />
     <EvalScopeConfigDrawer v-if="evalscopeDrawerVisible" v-model="evalscopeDrawerVisible" />
   </div>
 </template>

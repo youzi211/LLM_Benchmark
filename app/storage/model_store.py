@@ -70,7 +70,13 @@ class ModelStore:
         models = self._load()
         if any(m.id == config.id for m in models):
             raise ValueError(f"model_already_exists:{config.id}")
-        created = ModelConfig(**config.model_dump())
+        payload = config.model_dump(exclude={"copy_api_key_from"})
+        if not payload.get("api_key") and config.copy_api_key_from:
+            source = next((m for m in models if m.id == config.copy_api_key_from), None)
+            if source is None:
+                raise ValueError(f"source_model_not_found:{config.copy_api_key_from}")
+            payload["api_key"] = source.api_key
+        created = ModelConfig(**payload)
         models.append(created)
         self._save(models)
         return created

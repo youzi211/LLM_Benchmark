@@ -205,8 +205,15 @@ enabled, declared_context_tokens, declared_max_output_tokens, concurrency_levels
 | 状态码 | `error.code` | 场景 |
 |---|---|---|
 | `400` | `model_already_exists` | `id` 已存在。 |
+| `404` | `source_model_not_found` | `copy_api_key_from` 指定的源模型不存在。 |
 | `422` | FastAPI 参数校验错误 | 请求体字段缺失或格式不合法。 |
 | `500` | `storage_error` | 本地存储异常。 |
+
+> 创建时可选传 `copy_api_key_from`（已有模型 ID），当 `api_key` 留空时自动复用源模型的 API Key，便于同模型多节点快速克隆。
+
+### POST `/api/models/test`
+
+使用表单临时参数或已有模型配置（`model_id` / `copy_api_key_from`）发送一条最小请求（`max_tokens=8`）验证上游模型连通性，返回 `ok`、`latency_ms`、`http_status`、`model_echo`、`preview` 与脱敏后的 `error`。
 
 ### GET `/api/models`
 
@@ -872,6 +879,8 @@ Agent 请求示例：
 
 #### GET `/api/stress/datasets`
 
+支持可选 query 参数 `include_unavailable=true` 同时返回未落盘的数据集及其 `expected_path`、`download_hint`。
+
 返回压测数据集元信息，只展示本地已下载的数据集和不需要下载的内置数据集（random、speed_benchmark）。返回 default_dataset 和 datasets 字典，每个数据集包含 pretty_name、description、categories、is_default、vailable_local。
 
 #### GET `/api/stress/evalscope/health`
@@ -917,7 +926,11 @@ Agent 请求示例：
 
 #### GET `/api/stress/tasks/{task_id}`
 
-读取本地任务，并容错读取任务输出目录中的 EvalScope `progress.json`。任务不存在返回 `404 stress_task_not_found`。
+读取本地任务，并容错读取任务输出目录中的 EvalScope `progress.json` 以及已完成档位的 `benchmark_summary.json`（汇总为 `progress_detail.partial_runs`）。任务不存在返回 `404 stress_task_not_found`。
+
+#### GET `/api/stress/tasks/{task_id}/logs`
+
+读取任务输出目录中最新 `benchmark.log` 的尾部日志（可选 query 参数 `tail`，默认 `80`，最大 `500`），返回脱敏后的日志行列表。任务不存在返回 `404 stress_task_not_found`。
 
 #### POST `/api/stress/tasks/{task_id}/cancel`
 

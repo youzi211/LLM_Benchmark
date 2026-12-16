@@ -92,6 +92,23 @@ export async function getStressProgress(taskId: string): Promise<unknown> {
   return data?.progress_detail ?? null;
 }
 
+export interface StressLogTail {
+  task_id: string;
+  log_file: string | null;
+  lines: string[];
+  total_lines: number;
+}
+
+export async function getStressLogs(taskId: string, tail = 80): Promise<StressLogTail> {
+  const { data } = await http.get(`/stress/tasks/${encodeURIComponent(taskId)}/logs?tail=${tail}`);
+  return {
+    task_id: String(data?.task_id || taskId),
+    log_file: data?.log_file ?? null,
+    lines: Array.isArray(data?.lines) ? data.lines : [],
+    total_lines: Number(data?.total_lines || 0),
+  };
+}
+
 export async function cancelStressTask(taskId: string) {
   const { data } = await http.post(`/stress/tasks/${encodeURIComponent(taskId)}/cancel`);
   return data;
@@ -129,11 +146,14 @@ export interface StressDatasetMeta {
   is_local_resolvable?: boolean;
   available_local?: boolean;
   local_path?: string;
+  expected_path?: string;
+  download_hint?: string;
   [key: string]: unknown;
 }
 
-export async function fetchStressDatasets(): Promise<{ default_dataset: string; datasets: Record<string, StressDatasetMeta> }> {
-  const { data } = await http.get("/stress/datasets");
+export async function fetchStressDatasets(includeUnavailable = false): Promise<{ default_dataset: string; datasets: Record<string, StressDatasetMeta> }> {
+  const query = includeUnavailable ? "?include_unavailable=true" : "";
+  const { data } = await http.get(`/stress/datasets${query}`);
   return {
     default_dataset: data?.default_dataset ?? "",
     datasets: data?.datasets && typeof data.datasets === "object" ? data.datasets : {},

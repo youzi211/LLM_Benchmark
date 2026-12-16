@@ -429,18 +429,56 @@ class StressRunner:
         task = self._maybe_renormalize(self.task_store.get(task_id))
         if task is None:
             return None
-        progress = self._load_progress(Path(task.raw_output_dir)) if task.raw_output_dir else None
+        output_dir = Path(task.raw_output_dir) if task.raw_output_dir else None
+        progress = self._load_progress(output_dir) if output_dir else None
         if progress is not None:
             progress = self._enrich_progress(progress, task.request_config)
+        if task.status not in TERMINAL_STATUSES and output_dir is not None:
+            partial_runs = self._load_partial_runs(output_dir)
+            if partial_runs:
+                if progress is None:
+                    progress = StressProgress(status=task.status, partial_runs=partial_runs)
+                else:
+                    updates: dict[str, Any] = {"partial_runs": partial_runs}
+                    if progress.success_requests is None:
+                        updates["success_requests"] = sum(run.success or 0 for run in partial_runs)
+                    if progress.failed_requests is None:
+                        updates["failed_requests"] = sum(run.failed or 0 for run in partial_runs)
+                    progress = progress.model_copy(update=updates)
         if progress is not None and task.progress_detail != progress:
             task.progress_detail = progress
             if task.status not in TERMINAL_STATUSES:
                 completed = progress.completed_requests or 0
                 total = progress.total_requests or 0
                 percent = progress.percent if progress.percent is not None else 0
-                task.progress = f"压测进行中：{completed}/{total}（{percent:.1f}%）"
+                if total > 0:
+                    task.progress = f"压测进行中：{completed}/{total}（{percent:.1f}%）"
             task.updated_at = utc_now()
         return task
+
+    def read_log_tail(self, task_id: str, tail: int = 80) -> dict[str, Any] | None:
+        task = self.task_store.get(task_id)
+        if task is None:
+            return None
+        clamped_tail = max(1, min(int(tail or 80), 500))
+        if not task.raw_output_dir:
+            return {"task_id": task_id, "log_file": None, "lines": [], "total_lines": 0}
+        output_dir = Path(task.raw_output_dir)
+        try:
+            candidates = list(output_dir.rglob("benchmark.log")) if output_dir.is_dir() else []
+            if not candidates:
+                return {"task_id": task_id, "log_file": None, "lines": [], "total_lines": 0}
+            log_file = max(candidates, key=lambda path: path.stat().st_mtime_ns)
+            raw_lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines()
+            sliced = [redact_text(line) for line in raw_lines[-clamped_tail:]]
+            return {
+                "task_id": task_id,
+                "log_file": log_file.name,
+                "lines": sliced,
+                "total_lines": len(raw_lines),
+            }
+        except OSError:
+            return {"task_id": task_id, "log_file": None, "lines": [], "total_lines": 0}
 
     async def fetch_result(self, task_id: str):
         return self._maybe_renormalize(self.task_store.get(task_id))
@@ -505,6 +543,80 @@ class StressRunner:
             })
         except (OSError, ValueError, TypeError):
             return None
+
+    def _load_partial_runs(self, output_dir: Path) -> list[StressRunResult]:
+        """Parse completed tier benchmark_summary.json files while a multi-tier sweep is still running."""
+        try:
+            if not output_dir.is_dir():
+                return []
+            summary_files = list(output_dir.rglob("benchmark_summary.json"))
+        except OSError:
+            return []
+
+        runs: list[StressRunResult] = []
+        for summary_file in summary_files:
+            try:
+                raw = json.loads(summary_file.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    continue
+                label = summary_file.parent.name
+                parallel, number = _parse_parallel_number(label)
+                rate, rate_number = _parse_rate_number(label)
+                number = number if number is not None else rate_number
+
+                percentiles_file = summary_file.parent / "benchmark_percentile.json"
+                p50_lat = p95_lat = p99_lat = p95_ttft = p99_ttft = None
+                if percentiles_file.is_file():
+                    try:
+                        p_raw = json.loads(percentiles_file.read_text(encoding="utf-8"))
+                        p_rows = p_raw.get("rows") if isinstance(p_raw, dict) else p_raw
+                        if isinstance(p_rows, list):
+                            for row in p_rows:
+                                if not isinstance(row, dict):
+                                    continue
+                                pct = str(row.get("Percentiles") or row.get("percentile") or "").strip().lower()
+                                lat = row.get("Latency (s)") if "Latency (s)" in row else row.get("latency")
+                                ttft = row.get("TTFT (ms)") if "TTFT (ms)" in row else row.get("ttft")
+                                if pct in {"50%", "50", "p50"}:
+                                    p50_lat = lat
+                                elif pct in {"95%", "95", "p95"}:
+                                    p95_lat = lat
+                                    p95_ttft = ttft
+                                elif pct in {"99%", "99", "p99"}:
+                                    p99_lat = lat
+                                    p99_ttft = ttft
+                    except (OSError, ValueError, TypeError):
+                        pass
+
+                mapped = {
+                    "parallel": raw.get("Concurrency", parallel),
+                    "rate": raw.get("Request Rate (req/s)", rate),
+                    "number": number or raw.get("Total Requests"),
+                    "total": raw.get("Total Requests", number),
+                    "success": raw.get("Success Requests"),
+                    "failed": raw.get("Failed Requests"),
+                    "request_throughput": raw.get("Req Throughput (req/s)"),
+                    "output_throughput": raw.get("Output Throughput (tok/s)"),
+                    "total_throughput": raw.get("Total Throughput (tok/s)"),
+                    "input_throughput": raw.get("Input Throughput (tok/s)"),
+                    "avg_latency_seconds": raw.get("Avg Latency (s)"),
+                    "p50_latency_seconds": p50_lat,
+                    "p95_latency_seconds": p95_lat,
+                    "p99_latency_seconds": p99_lat,
+                    "avg_ttft_ms": raw.get("Avg TTFT (ms)"),
+                    "p95_ttft_ms": p95_ttft,
+                    "p99_ttft_ms": p99_ttft,
+                    "avg_tpot_ms": raw.get("Avg TPOT (ms)"),
+                    "avg_itl_ms": raw.get("Avg ITL (ms)"),
+                    "avg_input_tokens": raw.get("Avg Input Tokens"),
+                    "avg_output_tokens": raw.get("Avg Output Tokens"),
+                }
+                runs.append(self._normalize_run(mapped))
+            except (OSError, ValueError, TypeError):
+                continue
+
+        runs.sort(key=lambda item: (item.parallel or 0, item.rate or 0.0, item.number or 0))
+        return runs
 
     @staticmethod
     def _enrich_progress(progress: StressProgress, request_config: dict[str, Any]) -> StressProgress:

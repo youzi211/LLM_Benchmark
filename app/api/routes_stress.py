@@ -37,19 +37,25 @@ def evalscope_stress_health():
 
 
 def _effective_default_stress_dataset(datasets: dict[str, dict]) -> str | None:
-    if DEFAULT_STRESS_DATASET in datasets:
+    usable = {
+        name: meta
+        for name, meta in datasets.items()
+        if not meta.get("is_local_resolvable") or meta.get("available_local")
+    }
+    if DEFAULT_STRESS_DATASET in usable:
         return DEFAULT_STRESS_DATASET
-    if "speed_benchmark" in datasets:
+    if "speed_benchmark" in usable:
         return "speed_benchmark"
-    return next(iter(datasets), None)
+    return next(iter(usable), None)
 
 
-def _stress_dataset_metadata() -> dict:
-    """Return stress dataset metadata, only showing locally available or built-in datasets.
+def _stress_dataset_metadata(include_unavailable: bool = False) -> dict:
+    """Return stress dataset metadata.
 
     Non-local-resolvable datasets (random, speed_benchmark) are always shown
-    because they don't require downloading. Local-resolvable datasets are only
-    shown when the local file/directory exists in data/stress_datasets/.
+    because they don't require downloading. Local-resolvable datasets are shown
+    when the local file/directory exists in data/stress_datasets/, or also
+    included as unavailable hints when ``include_unavailable=True``.
     """
     datasets_dir = Path(os.getenv("LLM_BENCHMARK_STRESS_DATASETS_DIR", "data/stress_datasets"))
     result: dict[str, dict] = {}
@@ -74,17 +80,19 @@ def _stress_dataset_metadata() -> dict:
         row["available_local"] = available_local
         if local_path:
             row["local_path"] = local_path
-        # Skip local-resolvable datasets that aren't available locally;
-        # showing them would trigger a ModelScope download on use.
         if name in LOCAL_RESOLVABLE_STRESS_DATASETS and not available_local:
-            continue
+            if not include_unavailable:
+                continue
+            expected = str(datasets_dir / name)
+            row["expected_path"] = expected
+            row["download_hint"] = f"请将数据集下载到服务器 {expected}（或同名 .json/.jsonl）后点击刷新检测"
         result[name] = row
     return {"total": len(result), "default_dataset": _effective_default_stress_dataset(result), "datasets": result}
 
 
 @router.get("/datasets")
-def stress_datasets():
-    return _stress_dataset_metadata()
+def stress_datasets(include_unavailable: bool = False):
+    return _stress_dataset_metadata(include_unavailable=include_unavailable)
 
 
 @router.post("/tasks/default")
@@ -129,6 +137,14 @@ async def get_stress_task(task_id: str):
     if task is None:
         raise api_error(404, "stress_task_not_found", f"Stress task not found: {task_id}")
     return make_json_safe(task)
+
+
+@router.get("/tasks/{task_id}/logs")
+def get_stress_task_logs(task_id: str, tail: int = 80):
+    payload = _runner().read_log_tail(task_id, tail=tail)
+    if payload is None:
+        raise api_error(404, "stress_task_not_found", f"Stress task not found: {task_id}")
+    return make_json_safe(payload)
 
 
 @router.get("/tasks/{task_id}/result")

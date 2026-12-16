@@ -156,3 +156,63 @@ def test_model_store_clears_analysis_model_id_on_delete(tmp_path):
     assert store.get("report-analyzer") is None
     assert store.get("other") is not None
 
+
+def test_models_api_clone_copies_api_key_from_source(temp_data_dirs):
+    from app.main import app
+    from app.storage.model_store import ModelStore
+
+    data_dir, _ = temp_data_dirs
+    client = TestClient(app)
+    r1 = client.post("/api/models", json={
+        "id": "node-38400",
+        "name": "Node 38400",
+        "protocol": "chat_completions",
+        "base_url": "http://127.0.0.1:38400/v1",
+        "api_key": "sk-shared-secret-key",
+        "model": "Qwen4-35B-A3B",
+    })
+    assert r1.status_code == 200, r1.text
+
+    r2 = client.post("/api/models", json={
+        "id": "node-38500",
+        "name": "Node 38500",
+        "protocol": "chat_completions",
+        "base_url": "http://127.0.0.1:38500/v1",
+        "api_key": "",
+        "copy_api_key_from": "node-38400",
+        "model": "Qwen4-35B-A3B",
+    })
+    assert r2.status_code == 200, r2.text
+    assert ModelStore(data_dir / "models.json").get("node-38500").api_key == "sk-shared-secret-key"
+
+
+def test_models_api_test_connectivity(temp_data_dirs, monkeypatch):
+    from app.api import routes_models
+    from app.core.models import AdapterResponse
+    from app.main import app
+
+    class FakeAdapter:
+        async def complete(self, request):
+            return AdapterResponse(
+                ok=True,
+                http_status=200,
+                latency_ms=42.6,
+                content="OK",
+                raw={"model": "Qwen4-35B-A3B"},
+            )
+
+    monkeypatch.setattr(routes_models, "create_adapter", lambda cfg: FakeAdapter())
+    client = TestClient(app)
+    resp = client.post("/api/models/test", json={
+        "protocol": "chat_completions",
+        "base_url": "http://127.0.0.1:38400/v1",
+        "api_key": "sk-test-key",
+        "model": "Qwen4-35B-A3B",
+    })
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["http_status"] == 200
+    assert body["model_echo"] == "Qwen4-35B-A3B"
+    assert body["preview"] == "OK"
+
